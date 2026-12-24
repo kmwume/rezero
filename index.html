@@ -80,6 +80,7 @@ label{display:block;margin:12px 0 4px;font-size:14px;color:#aaa}
 <button class="g" id="savePoint">저장점 만들기</button>
 <button class="g" id="die">사망귀환</button>
 <button class="g" id="showChanges">나비효과 기록</button>
+<button id="mode"></button>
 <button class="g" id="retry">다시 생성</button>
 <button class="g" id="export">백업</button>
 <button class="g" id="import">불러오기</button>
@@ -178,22 +179,54 @@ ${VOICE}
 ${$('notes').value.trim()?'[원작 자료]\n'+$('notes').value.trim()+'\n':''}${S.summary?'[지금까지의 줄거리]\n'+S.summary:''}`;
 }
 
-async function call(system,contents){
+const MODES={fast:'⚡ 빠름',mid:'⚖️ 균형',deep:'🔍 꼼꼼'};
+const modeNow=()=>MODES[store.get('rz_mode')]?store.get('rz_mode'):'mid';
+const liteModel=not=>[...$('model').options].map(o=>o.value).find(v=>/flash-lite/.test(v)&&v!==not)||'gemini-3.5-flash-lite';
+// onText를 주면 글자가 생성되는 대로 전달. 생각 시간은 줄이고, 혼잡하면 Lite 모델로 한 번 더 시도
+async function call(system,contents,onText){
 const key=$('key').value.trim();
-const r=await fetch(API+'models/'+$('model').value+':generateContent',{method:'POST',
-headers:{'Content-Type':'application/json','x-goog-api-key':key},
-body:JSON.stringify({systemInstruction:{parts:[{text:system}]},contents})});
-const j=await r.json();
+const mode=onText?modeNow():'mid';
+let model=mode==='fast'?liteModel():$('model').value,think=/gemini-3/.test(model),switched=false;
+for(;;){
+const body={systemInstruction:{parts:[{text:system}]},contents};
+if(think)body.generationConfig={thinkingConfig:{thinkingLevel:mode==='deep'?'high':'low'}};
+const r=await fetch(API+'models/'+model+':streamGenerateContent?alt=sse',{method:'POST',
+headers:{'Content-Type':'application/json','x-goog-api-key':key},body:JSON.stringify(body)});
 if(!r.ok){
- if(r.status===429)throw new Error('무료 사용량 한도예요. 잠시 뒤 다시 하거나 다른 Flash/Lite 모델을 고르세요.');
- throw new Error(j.error?.message||r.status);
+ const j=await r.json().catch(()=>({})),msg=j.error?.message||String(r.status);
+ if(r.status===400&&think&&/think/i.test(msg)){think=false;continue}
+ if((r.status===503||r.status===429)&&!switched){
+  const lite=liteModel(model);
+  if(lite!==model){model=lite;think=/gemini-3/.test(model);switched=true;continue}
+ }
+ if(r.status===429)throw new Error('무료 사용량 한도예요. 잠시 뒤 다시 해 주세요.');
+ if(r.status===503)throw new Error('지금 모델이 붐벼요. 잠시 뒤 다시 생성을 눌러 주세요.');
+ throw new Error(msg);
 }
-const t=j.candidates?.[0]?.content?.parts?.filter(p=>!p.thought).map(p=>p.text||'').join('');
+const reader=r.body.getReader(),dec=new TextDecoder();
+let buf='',t='',finished=false;
+for(;;){
+ const {value,done}=await reader.read();
+ buf+=done?dec.decode()+'\n':dec.decode(value,{stream:true});
+ const lines=buf.split('\n');buf=lines.pop();
+ for(const line of lines){
+  if(!line.startsWith('data:'))continue;
+  const j=JSON.parse(line.slice(5));
+  if(j.error)throw new Error(j.error.message);
+  const c=j.candidates?.[0];
+  if(c?.finishReason)finished=true;
+  const piece=c?.content?.parts?.filter(p=>!p.thought).map(p=>p.text||'').join('')||'';
+  if(piece){t+=piece;onText?.(t)}
+ }
+ if(done)break;
+}
 if(!t)throw new Error('답변이 비어 있어요(필터에 걸렸을 수 있어요). 표현을 바꿔 보세요.');
+if(!finished)throw new Error('답변이 중간에 끊겼어요.');
+call.used=model;
 return t;
 }
+}
 
-// *행동*, "대사", (독백), [상태]·[변화]를 구분해서 보여줌. 텍스트로만 넣어 HTML은 실행되지 않음
 function fill(el,text){
 const re=/(\*[^*\n]+\*)|("[^"\n]*"|“[^”\n]*”)|(\([^()\n]*\))|(^\[(?:상태|변화)\].*$)/gm;
 let i=0,x;
@@ -204,14 +237,14 @@ put('',text.slice(i));
 function add(cls,text){const d=document.createElement('div');d.className='m '+cls;fill(d,text);$('log').appendChild(d);return d}
 function render(){
 $('log').textContent='';
-S.all.forEach(m=>add(m.role,m.text));
+S.all.forEach(m=>{const d=add(m.role,m.text);if(m.by){const e=document.createElement('div');e.className='meta';e.textContent=m.by;d.appendChild(e)}});
 const last=[...S.all].reverse().find(m=>m.role==='model');
 const st=last&&last.text.match(/\[상태\].*$/m);
 $('status').textContent=st?st[0]:'상태창';
 $('die').style.display=$('savePoint').style.display=S.cfg.rbd?'':'none';
 $('log').scrollTop=$('log').scrollHeight;
 }
-function setBusy(b){busy=b;['send','retry','die','savePoint','toSetup','import'].forEach(i=>$(i).disabled=b)}
+function setBusy(b){busy=b;['mode','send','retry','die','savePoint','toSetup','import'].forEach(i=>$(i).disabled=b)}
 
 // 오래된 대화는 줄거리로 압축해 설정을 덜 잊고 사용량을 아낌
 async function compress(){
@@ -232,10 +265,12 @@ $('log').scrollTop=$('log').scrollHeight;
 try{
 const contents=S.hist.map(m=>({role:m.role,parts:[{text:m.text}]}));
 if(contents[0]?.role!=='user')contents.unshift({role:'user',parts:[{text:'(이어서)'}]});
-const t=await call(systemPrompt(),contents);
-const m={role:'model',text:t};S.hist.push(m);S.all.push(m);
-await compress();save();render();
-const els=$('log').children;els[els.length-1].scrollIntoView();
+const t=await call(systemPrompt(),contents,x=>{
+const log=$('log'),stick=log.scrollHeight-log.scrollTop-log.clientHeight<80;
+wait.textContent='';fill(wait,x);if(stick)log.scrollTop=log.scrollHeight});
+const m={role:'model',text:t,by:MODES[modeNow()]+' · '+call.used};S.hist.push(m);S.all.push(m);
+save();render();
+await compress();save();
 }catch(e){wait.className='m sys';wait.textContent='오류: '+e.message+'\n(다시 생성을 누르면 재시도해요)'}
 setBusy(false);
 }
@@ -247,6 +282,9 @@ const pre=a&&!/\s$/.test(t.value.slice(0,a))?' ':'';
 t.setRangeText(pre+k[0]+sel+k[1],a,z,'end');
 if(!sel)t.selectionStart=t.selectionEnd=t.selectionEnd-1;
 t.focus()});
+const showMode=()=>$('mode').textContent=MODES[modeNow()];
+$('mode').onclick=()=>{const k=Object.keys(MODES);store.set('rz_mode',k[(k.indexOf(modeNow())+1)%k.length]);showMode()};
+showMode();
 $('send').onclick=()=>{const v=$('input').value.trim();if(!v||busy)return;
 if(S.hist.at(-1)?.role==='user'){S.hist.pop();S.all.pop()}
 $('input').value='';say(v)};
